@@ -120,6 +120,38 @@ class CreatePurchaseOrderRequest(BaseModel):
     expected_delivery_date: str
     notes: Optional[str] = None
 
+class Task(BaseModel):
+    id: Optional[int] = None
+    title: str
+    priority: str
+    dueDate: str
+    status: str = 'pending'
+
+class RestockRecommendation(BaseModel):
+    sku: str
+    name: str
+    category: str
+    warehouse: str
+    quantity_on_hand: int
+    reorder_point: int
+    shortfall: int
+    recommended_qty: int
+    unit_cost: float
+    line_total: float
+    priority: str
+    demand_trend: Optional[str] = None
+    priority_score: float
+    is_partial: bool
+
+class RestockResponse(BaseModel):
+    budget: float
+    total_cost: float
+    remaining_budget: float
+    items_count: int
+    fully_funded: int
+    partially_funded: int
+    recommendations: List[RestockRecommendation]
+
 # API endpoints
 @app.get("/")
 def root():
@@ -303,6 +335,143 @@ def get_monthly_trends():
     result = list(months.values())
     result.sort(key=lambda x: x['month'])
     return result
+
+@app.get("/api/restock/recommendations", response_model=RestockResponse)
+def get_restock_recommendations(
+    budget: float,
+    warehouse: Optional[str] = None,
+    category: Optional[str] = None
+):
+    """Recommend which items to restock given a dollar budget."""
+    filtered = apply_filters(inventory_items, warehouse, category)
+    candidates = [item for item in filtered if item["quantity_on_hand"] < item["reorder_point"]]
+
+    demand_lookup = {f["item_sku"]: f for f in demand_forecasts}
+
+    DEMAND_MULTIPLIER = {"increasing": 1.3, "stable": 1.0, "decreasing": 0.8}
+
+    scored = []
+    for item in candidates:
+        reorder_point = item["reorder_point"]
+        qty_on_hand = item["quantity_on_hand"]
+        unit_cost = item["unit_cost"]
+        shortfall = reorder_point - qty_on_hand
+
+        forecast = demand_lookup.get(item["sku"])
+        demand_trend = forecast["trend"] if forecast else None
+        multiplier = DEMAND_MULTIPLIER.get(demand_trend, 1.0)
+
+        urgency = shortfall / reorder_point
+        priority_score = round(urgency * multiplier, 4)
+
+        if priority_score >= 0.8:
+            priority = "critical"
+        elif priority_score >= 0.5:
+            priority = "high"
+        elif priority_score >= 0.3:
+            priority = "medium"
+        else:
+            priority = "low"
+
+        target = reorder_point * 2
+        if forecast:
+            target = max(target, reorder_point + forecast["forecasted_demand"])
+        recommended_qty = target - qty_on_hand
+        line_total = round(recommended_qty * unit_cost, 2)
+
+        scored.append({
+            "sku": item["sku"],
+            "name": item["name"],
+            "category": item["category"],
+            "warehouse": item["warehouse"],
+            "quantity_on_hand": qty_on_hand,
+            "reorder_point": reorder_point,
+            "shortfall": shortfall,
+            "recommended_qty": recommended_qty,
+            "unit_cost": unit_cost,
+            "line_total": line_total,
+            "priority": priority,
+            "demand_trend": demand_trend,
+            "priority_score": priority_score,
+            "is_partial": False,
+        })
+
+    scored.sort(key=lambda x: x["priority_score"], reverse=True)
+
+    recommendations = []
+    remaining = budget
+    fully_funded = 0
+    partially_funded = 0
+    skipped = []
+
+    for item in scored:
+        if item["line_total"] <= remaining:
+            recommendations.append(item)
+            remaining -= item["line_total"]
+            fully_funded += 1
+        else:
+            skipped.append(item)
+
+    # Partial-fund the highest-priority skipped item that we can afford at least 1 unit of
+    for item in skipped:
+        if remaining >= item["unit_cost"]:
+            partial_qty = int(remaining / item["unit_cost"])
+            partial_item = dict(item)
+            partial_item["recommended_qty"] = partial_qty
+            partial_item["line_total"] = round(partial_qty * item["unit_cost"], 2)
+            partial_item["is_partial"] = True
+            recommendations.append(partial_item)
+            remaining -= partial_item["line_total"]
+            partially_funded += 1
+            break
+
+    total_cost = round(budget - remaining, 2)
+
+    return {
+        "budget": budget,
+        "total_cost": total_cost,
+        "remaining_budget": round(remaining, 2),
+        "items_count": len(recommendations),
+        "fully_funded": fully_funded,
+        "partially_funded": partially_funded,
+        "recommendations": recommendations,
+    }
+
+
+# In-memory tasks store
+_tasks: list = []
+_task_counter: int = 1
+
+@app.get("/api/tasks", response_model=List[Task])
+def get_tasks():
+    return _tasks
+
+@app.post("/api/tasks", response_model=Task)
+def create_task(task: Task):
+    global _task_counter
+    new_task = task.model_dump()
+    new_task['id'] = _task_counter
+    _task_counter += 1
+    _tasks.append(new_task)
+    return new_task
+
+@app.delete("/api/tasks/{task_id}")
+def delete_task(task_id: int):
+    global _tasks
+    task = next((t for t in _tasks if t['id'] == task_id), None)
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+    _tasks = [t for t in _tasks if t['id'] != task_id]
+    return {"success": True}
+
+@app.patch("/api/tasks/{task_id}", response_model=Task)
+def toggle_task(task_id: int):
+    task = next((t for t in _tasks if t['id'] == task_id), None)
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+    task['status'] = 'completed' if task['status'] == 'pending' else 'pending'
+    return task
+
 
 if __name__ == "__main__":
     import uvicorn
